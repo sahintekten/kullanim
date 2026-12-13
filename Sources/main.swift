@@ -26,6 +26,7 @@ func parseDate(_ value: Any?) -> Date? {
 }
 
 func loadReading() -> Reading? {
+    ownerOnly(dataURL)
     guard let data = try? Data(contentsOf: dataURL),
           let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
           let list = root["rateLimits"] as? [[String: Any]] else { return nil }
@@ -232,7 +233,19 @@ func writeLog(_ line: String) {
     try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
     let previous = (try? String(contentsOf: url, encoding: .utf8))?.split(separator: "\n").suffix(29).map(String.init) ?? []
     let lines = previous + [utcStamp() + " " + String(line.prefix(900))]
-    try? (lines.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
+    writeOwnerOnly(Data((lines.joined(separator: "\n") + "\n").utf8), to: url)
+}
+
+/// Önce yalnız bu kullanıcının okuyabileceği (0600) geçici dosyaya yazar, sonra yerine taşır.
+func writeOwnerOnly(_ data: Data, to url: URL) {
+    let temp = url.deletingLastPathComponent().appendingPathComponent("." + url.lastPathComponent + "." + UUID().uuidString)
+    guard FileManager.default.createFile(atPath: temp.path, contents: data, attributes: [.posixPermissions: 0o600]) else { return }
+    if rename(temp.path, url.path) != 0 { try? FileManager.default.removeItem(at: temp) }
+}
+
+/// Dosyayı yalnız bu kullanıcının okuyabileceği hâle getirir (0600).
+func ownerOnly(_ url: URL) {
+    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
 }
 
 /// Yalnız yüzde ve sıfırlanma zamanı kabul eder, dosyaya yazar.
@@ -249,7 +262,7 @@ func saveReading(_ list: [[String: Any]], source: String, note: String? = nil) -
           let data = try? JSONSerialization.data(withJSONObject: ["updatedAt": utcStamp(), "source": source, "rateLimits": clean], options: [.prettyPrinted])
     else { return false }
     try? FileManager.default.createDirectory(at: dataURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-    try? data.write(to: dataURL, options: .atomic)
+    writeOwnerOnly(data, to: dataURL)
     writeLog(source + " tamam: " + clean.compactMap { $0["kind"] as? String }.joined(separator: ",")
              + (note.map { " | iskelet: " + String($0.prefix(600)) } ?? ""))
     return true
@@ -318,7 +331,7 @@ unique.sort((a, b) => ORDER(a.kind) - ORDER(b.kind))
 return JSON.stringify({ rateLimits: unique, shape: shapeOf(data, 0).slice(0, 600) })
 """
 
-final class ClaudeLink: NSObject, NSWindowDelegate, WKNavigationDelegate {
+final class ClaudeLink: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
     static let shared = ClaudeLink()
     static let connectedKey = "claudeAiConnected"
     var isConnected: Bool { UserDefaults.standard.bool(forKey: ClaudeLink.connectedKey) }
@@ -343,6 +356,8 @@ final class ClaudeLink: NSObject, NSWindowDelegate, WKNavigationDelegate {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
         let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 480, height: 720), configuration: config)
+        view.navigationDelegate = self
+        view.uiDelegate = self
         let window = NSWindow(contentRect: view.frame, styleMask: [.titled, .closable, .resizable, .miniaturizable],
                               backing: .buffered, defer: false)
         window.title = L("claude.ai'ye giriş · Kullanım", "Sign in to claude.ai · Kullanım")
@@ -364,7 +379,7 @@ final class ClaudeLink: NSObject, NSWindowDelegate, WKNavigationDelegate {
     private func checkLogin() {
         guard let view = loginView, view.url?.host == "claude.ai" else { return }
         let js = "const r = await fetch('/api/organizations', { credentials: 'include' }); if (!r.ok) return 0; const j = await r.json(); return Array.isArray(j) ? j.length : 0"
-        view.callAsyncJavaScript(js, arguments: [:], in: nil, in: .page) { [weak self] result in
+        view.callAsyncJavaScript(js, arguments: [:], in: nil, in: .defaultClient) { [weak self] result in
             if case .success(let value) = result, let count = value as? NSNumber, count.intValue > 0 { self?.loginSucceeded() }
         }
     }
@@ -389,7 +404,9 @@ final class ClaudeLink: NSObject, NSWindowDelegate, WKNavigationDelegate {
         let store = WKWebsiteDataStore.default()
         let types = WKWebsiteDataStore.allWebsiteDataTypes()
         store.fetchDataRecords(ofTypes: types) { records in
-            store.removeData(ofTypes: types, for: records.filter { $0.displayName.contains("claude") }) {}
+            // Uygulama yalnız claude.ai için web görünümü açar; giriş sırasında başka alan adı da çerez
+            // bırakabilir, bu yüzden uygulamanın bütün web verisi silinir.
+            store.removeData(ofTypes: types, for: records) {}
         }
         onChange?()
     }
@@ -407,9 +424,44 @@ final class ClaudeLink: NSObject, NSWindowDelegate, WKNavigationDelegate {
         view.load(URLRequest(url: URL(string: "https://claude.ai/api/organizations")!))
     }
 
+    /// Uygulamanın içinde yalnız claude.ai (ve Anthropic'in kendi sayfaları) açılır.
+    static func isTrusted(_ url: URL?) -> Bool {
+        guard let url = url, url.scheme?.lowercased() == "https", let host = url.host?.lowercased() else { return false }
+        return ["claude.ai", "anthropic.com"].contains { host == $0 || host.hasSuffix("." + $0) }
+    }
+
+    /// Ana pencerede yalnız güvenilen adresler açılır; başka bir bağlantı varsayılan tarayıcıya gider.
+    /// Sayfanın içindeki çerçeveler (ör. Cloudflare doğrulaması) yalnız https ise yüklenir.
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        let url = navigationAction.request.url
+        let scheme = url?.scheme?.lowercased()
+        if navigationAction.targetFrame?.isMainFrame ?? true {
+            if ClaudeLink.isTrusted(url) { decisionHandler(.allow); return }
+            decisionHandler(.cancel)
+            if webView === loginView, let url = url, scheme == "https", navigationAction.navigationType == .linkActivated {
+                NSWorkspace.shared.open(url)
+            }
+            return
+        }
+        decisionHandler(scheme == "https" || scheme == "about" ? .allow : .cancel)
+    }
+
+    /// Sayfa yeni pencere isterse: güvenilen adres aynı pencerede, başkası varsayılan tarayıcıda açılır.
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                 for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        guard let url = navigationAction.request.url else { return nil }
+        if ClaudeLink.isTrusted(url) { webView.load(URLRequest(url: url)) }
+        else if url.scheme?.lowercased() == "https" { NSWorkspace.shared.open(url) }
+        return nil
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard webView === poller else { return }
-        webView.callAsyncJavaScript(usageScript, arguments: [:], in: nil, in: .page) { [weak self] result in
+        guard webView.url?.host?.lowercased() == "claude.ai" else {
+            writeLog("claude.ai: beklenmeyen sayfa"); poller = nil; return
+        }
+        webView.callAsyncJavaScript(usageScript, arguments: [:], in: nil, in: .defaultClient) { [weak self] result in
             switch result {
             case .success(let value):
                 if let text = value as? String, let data = text.data(using: .utf8),
@@ -527,7 +579,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 // MARK: - Önizleme (yalnız geliştirme için)
 
 func renderPreview(to path: String, icons: [Icon], percents: [Double]) {
-    let barW: CGFloat = 270, barH: CGFloat = 26, rowH: CGFloat = 36, numW: CGFloat = 24, pad: CGFloat = 12, gap: CGFloat = 12, scale: CGFloat = 4
+    let barW: CGFloat = 270, barH: CGFloat = 26, rowH: CGFloat = 36, numW: CGFloat = icons.count > 1 ? 24 : 0, pad: CGFloat = 12, gap: CGFloat = 12, scale: CGFloat = 4
     let panel = PanelView(reading: loadReading())
     let width = pad * 2 + numW + (barW + gap) * CGFloat(percents.count) - gap
     let height = pad * 3 + rowH * CGFloat(icons.count) + panel.bounds.height
@@ -541,7 +593,7 @@ func renderPreview(to path: String, icons: [Icon], percents: [Double]) {
     let text: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular), .foregroundColor: NSColor.white]
     for (row, icon) in icons.enumerated() {
         let y0 = height - pad - rowH * CGFloat(row + 1) + (rowH - barH) / 2
-        ("\(row + 1)" as NSString).draw(at: NSPoint(x: pad, y: y0 + 4), withAttributes: num)
+        if icons.count > 1 { ("\(row + 1)" as NSString).draw(at: NSPoint(x: pad, y: y0 + 4), withAttributes: num) }
         for (column, percent) in percents.enumerated() {
             let x0 = pad + numW + CGFloat(column) * (barW + gap)
             NSColor(red: 0.16, green: 0.17, blue: 0.20, alpha: 1).setFill()
